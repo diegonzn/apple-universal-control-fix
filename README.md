@@ -24,9 +24,11 @@ Restarting those two daemons by hand works, but you have to notice the drop, ope
 ## What it does
 
 - Follows the `UniversalControl` log live (`log stream`). It does not poll and uses almost no CPU while idle.
+- When UC starts its 45 s countdown to a drop and the other Mac has not shown up again 25 s in, it restarts `sharingd` alone while the link is still up, to avoid the drop (see [Acting before the drop](#acting-before-the-drop)).
 - When the connection list goes empty, it starts a timer.
 - If UC reconnects on its own within the **grace period** (5 s by default), it does nothing.
 - If not, it restarts `rapportd` and `sharingd` and shows a notification (see [Why both daemons are restarted at once](#why-both-daemons-are-restarted-at-once)).
+- If the link is still down 20 s later, it restarts `sharingd` alone, and once more 20 s after that (a `nudge`, see [Why some reconnects take 20 to 40 seconds](#why-some-reconnects-take-20-to-40-seconds)).
 - If the link is still down, it retries after **1, 2, 5 and then every 10 minutes**, so it does not hammer the system while the other Mac is asleep or away. Retries are silent: you get one notification when the link drops and one more if the other Mac still has not answered after about 8 minutes (usually because it is off or asleep).
 - If UC is already reconnecting (`pending` or `connecting`) when a fix comes due, the fix waits up to 10 s, because restarting `rapportd` in the middle of the handshake severs it and makes the outage longer.
 - Every fifth fix also restarts `UniversalControl`, which otherwise piles up links with each `rapportd` restart until it gets slow or refuses to cross. It also watches for that state directly and for memory bloat (see [Link storms and memory](#link-storms-and-memory)).
@@ -76,7 +78,7 @@ Example output:
 2026-10-02 12:32:10 restart sharingd: Universal Clipboard stuck, 3 Handoff key requests failed
 ```
 
-The second drop recovered on its own in 2 s, so the watchdog left it alone. A `fix #2` line means the first restart was not enough. A fix that reads `(rapportd+sharingd+UniversalControl, ...)` is the fifth `rapportd` restart since `UniversalControl` started, so that one was restarted too.
+The second drop recovered on its own in 2 s, so the watchdog left it alone. A `nudge (sharingd, down for 25s)` line means the link was still down 20 s after the fix, so `sharingd` was restarted again by itself. A `nudge (sharingd, other Mac unseen on Bluetooth for 27s, link still up)` line is the same restart done before a drop; it is followed by `other Mac seen again 8s after the nudge, drop avoided` if it worked, or by `down` if it did not. A `fix #2` line means the first restart and both nudges were not enough. A fix that reads `(rapportd+sharingd+UniversalControl, ...)` is the fifth `rapportd` restart since `UniversalControl` started, so that one was restarted too.
 
 A `bounce` line means the pointer crossed to the other Mac but that Mac refused it (UC logs `TargetReply status=2 ... REJECTED`), so it jumped back to this screen. The link itself stays up, so the watchdog does not act on it; the line is there so you can match it to what you saw. The reason for the refusal is only logged on the other Mac. To see it, run this there while you reproduce the bounce:
 
@@ -114,12 +116,14 @@ This removes the LaunchAgent, the script and the notification helper. It keeps t
 
 ## How it works
 
-The script matches two kinds of lines from `UniversalControl` (category `CONN`):
+The script matches these lines from `UniversalControl` (categories `CONN` and `DISC`):
 
 | Log line | Meaning |
 |---|---|
 | `... update connections: [XXXXXXXX (disconnecting)] -> []` | The peer is gone: start the timer |
 | `... update connections: [XXXXXXXX (connecting)] -> [XXXXXXXX (connected)]` | The peer is back: reset |
+| `IDS XXXXXXXX: Scheduling Device Expiration in 45.000s` | The peer is no longer seen on Bluetooth: a drop follows in 45 s |
+| `IDS XXXXXXXX: Canceled Device Expiration` | The peer was seen again: no drop |
 
 Every fix is `killall rapportd sharingd`. Both daemons run as your user, and launchd restarts them at once. `log stream` feeds a FIFO so the loop can read with a timeout and detect if the stream dies (bash 3.2's `read -t` cannot tell a timeout from EOF). If the stream dies, the script exits and launchd starts it again.
 
@@ -175,7 +179,34 @@ First six hours on the 2013 iMac:
 
 ## Why some reconnects take 20 to 40 seconds
 
-After the fix, the Wi-Fi peer-to-peer link (AWDL) between the Macs comes back within about 2 seconds. Even so, Universal Control does not reconnect until `sharingd` has **identified a fresh BLE advertisement from the other Mac** that reports its activity level (screen on). Until then the peer shows up as `AL Unknown(0)` and UC waits. On an old Bluetooth 4.0 radio, catching that advertisement can take 2 to 40 seconds. Restarting again would not help, because it would only restart that wait.
+After the fix, the Wi-Fi peer-to-peer link (AWDL) between the Macs comes back within about 2 seconds. Even so, Universal Control does not reconnect until `sharingd` has **identified a fresh BLE advertisement from the other Mac** that reports its activity level (screen on). Until then the peer shows up as `AL Unknown(0)` and UC waits. On an old Bluetooth 4.0 radio, catching that advertisement can take 2 to 40 seconds, and now and then more than a minute.
+
+The wait is mostly luck. `bluetoothd` listens for only 30 ms out of every 300 (`Starting passive scan (300.00ms/30.00ms)` in its log), and the other Mac's advertisement has to land in one of those windows. A plain CoreBluetooth scan from a helper app does not change that: `bluetoothd` accepted a request for 30 ms out of every 60 and kept scanning at 30 out of 300.
+
+What does change the odds is a new `sharingd`. On the afternoon of 2 October, `sharingd` was started 21 times:
+
+| Time until the new `sharingd` saw the other Mac | Starts |
+|---|---|
+| Within 9 s | 11 |
+| 12 s | 2 |
+| 16 to 48 s | 7 |
+| Not seen after 64 s (fix #2 restarted it, and the next one saw it in 6 s) | 1 |
+
+So a new `sharingd` sees the other Mac within 9 s about half the time. Once 15 s have passed without it, only one wait in three or four ends in the following 9 s. That is why the watchdog does not sit out the whole minute until fix #2: 20 s after the fix it restarts `sharingd` alone, and again 20 s later if UC has not started to reconnect. `rapportd` is left running for these, because its link is already back and every `rapportd` restart adds to the pile described in [Link storms and memory](#link-storms-and-memory). The nudges only happen after fix #1; if two of them and fix #2 have not helped, the other Mac is probably asleep. The table is one afternoon and 21 starts, so the numbers are rough.
+
+### Acting before the drop
+
+UC announces every drop 45 s ahead: when `sharingd` loses sight of the other Mac it logs `Scheduling Device Expiration in 45.000s`, and it logs `Canceled Device Expiration` if the Mac shows up again in time. On the same afternoon there were 95 of these countdowns:
+
+| Countdown ended | Count |
+|---|---|
+| Canceled within 25 s | 62 |
+| Canceled between 25 and 45 s | 15 |
+| Ran out: the link dropped | 18 |
+
+So a countdown that reaches 25 s ends in a drop more often than not (18 of 33). At that point the watchdog restarts `sharingd` alone, once per countdown, which gives a new `sharingd` 15 to 20 s to see the other Mac; in the table above that happened within 15 s in 13 of 21 starts. The link runs through `rapportd`, so the pointer keeps working meanwhile. If the countdown runs out anyway, the drop is handled like any other.
+
+The cost is more `sharingd` restarts: about 10 an hour on that afternoon, 5 or 6 of which the following drop would have caused anyway. Each one can trigger the clipboard repair described in [Universal Clipboard stuck after a sharingd restart](#universal-clipboard-stuck-after-a-sharingd-restart). `sharingd` was restarted by itself with the link up only twice before this was added (the link stayed up once and blinked for half a second the other time), so how many drops it really avoids is not measured yet. The log says which: count the `drop avoided` lines against the `link still up` ones.
 
 ## Things that did not help
 
@@ -193,6 +224,8 @@ After the fix, the Wi-Fi peer-to-peer link (AWDL) between the Macs comes back wi
 | FR-2 | Take no action if UC reconnects on its own within `UC_GRACE` seconds. |
 | FR-3 | After `UC_GRACE` seconds down, restart `rapportd` and `sharingd`. |
 | FR-4 | While still down, keep retrying with backoff: 60 s, 120 s, 300 s, then every 600 s. |
+| FR-16 | Between the first and the second fix, restart `sharingd` alone 20 s after its last restart, unless UC has logged a `pending` or `connecting` peer since then. |
+| FR-17 | When UC schedules a device expiration and has not canceled it 25 s later, restart `sharingd` alone, once per countdown and not within 20 s of another `sharingd` restart; log whether the drop was avoided. |
 | FR-15 | On every fifth `rapportd` restart since `UniversalControl` started, restart `UniversalControl` in the same fix. |
 | FR-13 | Hold any fix for 10 s after UC logs a `pending` or `connecting` peer, so a fix never severs a reconnection in progress. |
 | FR-11 | Count rapport link activations per minute; above `UC_STORM_MAX`, restart `rapportd` and `UniversalControl`, at most once every 10 min. |

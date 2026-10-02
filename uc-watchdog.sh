@@ -1,7 +1,7 @@
 #!/bin/bash
 # uc-watchdog: keeps macOS Universal Control connected.
 #
-# Follows the UniversalControl and sharingd logs live and acts on four
+# Follows the UniversalControl and sharingd logs live and acts on five
 # problems:
 #
 # 1. The peer Mac drops and does not come back within UC_GRACE seconds.
@@ -9,7 +9,10 @@
 #    device discovery and BLE scanning), then retry with growing waits
 #    (1, 2, 5, 10 min) so it does not hammer the system while the other Mac
 #    is asleep. A fix that comes due while UC is already reconnecting waits
-#    HOLD seconds, so it never severs a handshake.
+#    HOLD seconds, so it never severs a handshake. Between fix #1 and fix #2
+#    it restarts sharingd alone every NUDGE seconds: UC only reconnects once
+#    sharingd sees the other Mac on Bluetooth again, and a new sharingd
+#    usually does within 10 s, while one that missed it can take a minute.
 #
 # 2. A "link storm": UniversalControl activates dozens to thousands of
 #    rapport links per minute. It piles up links with every rapportd
@@ -31,6 +34,12 @@
 #    100 or more ahead. The counter is read from sharingd's adverts, so
 #    this normally happens before the first failed key request.
 #
+# 5. A drop that is on its way. UC drops the peer 45 s after sharingd stops
+#    seeing it on Bluetooth, and logs the countdown. Fix: if the other Mac
+#    has not shown up again PRE seconds into the countdown, restart
+#    sharingd alone, while the link is still up, so a new one gets a
+#    chance to see it before the 45 s are over.
+#
 # Runs as a per-user LaunchAgent (see install.sh). Needs no root.
 # https://github.com/diegonzn/apple-universal-control-fix
 
@@ -41,14 +50,17 @@ STORM_MAX=${UC_STORM_MAX:-60}   # link activations per minute that count as a st
 MEM_MAX=${UC_MEM_MAX:-200}      # MB of UniversalControl memory that trigger a restart
 BACKOFF=(60 120 300 600)        # seconds to wait after fix #1, #2, #3, #4+
 HOLD=10                         # seconds a fix waits while UC is mid-handshake
-KEY_MAX=3                       # failed Handoff key requests in 2 min that mean a stuck clipboard
+NUDGE=20                        # seconds after a sharingd restart before restarting it again
+PRE=25                          # seconds into UC's 45 s countdown before restarting sharingd
+KEY_MAX=3                      # failed Handoff key requests in 2 min that mean a stuck clipboard
 UC_EVERY=5                      # every 5th rapportd restart also restarts UniversalControl
 UC_JOB="gui/$(id -u)/com.apple.ensemble"   # launchd job that runs UniversalControl
 
-state=unknown; down_since=0; last_fix=0; tries=0; connecting_at=-9999
+state=unknown; down_since=0; last_fix=0; last_kick=-9999; tries=0; connecting_at=-9999
 acts=0; win_start=$SECONDS; last_uc_restart=-9999; uc_pending=0; rp_restarts=0
 key_fails=0; key_first=-9999; key_fix_last=-9999; key_fix_prev=-9999
 sd_pid=; ctr_last=-1; ctr_back=-1
+expire_at=-1; pre_at=-1
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
@@ -80,12 +92,24 @@ fix() {
         launchctl kickstart -k "$UC_JOB" 2>/dev/null
         last_uc_restart=$SECONDS; rp_restarts=0; what="$what+UniversalControl"
     fi
-    last_fix=$SECONDS
+    last_fix=$SECONDS; last_kick=$last_fix
     log "fix #$tries ($what, down for $((last_fix - down_since))s)"
     case $tries in
         1) notify "Connection lost, reconnecting..." ;;
         4) notify "Other Mac not responding (off or asleep?). Retrying quietly every 10 min." ;;
     esac
+}
+
+# After a fix the link is back within 2 s, but UC stays disconnected until
+# sharingd sees the other Mac's Bluetooth advert again. bluetoothd listens
+# only 30 ms of every 300, so that is luck: a new sharingd sees it within
+# 10 s about half the time, and after that only one wait in three ends in
+# the next 10 s. So restart sharingd alone and take the first 10 s again.
+# rapportd stays up: its link is fine, and restarting it grows the link pile.
+nudge() {
+    killall sharingd 2>/dev/null
+    last_kick=$SECONDS
+    log "nudge (sharingd, down for $((last_kick - down_since))s)"
 }
 
 # Restarts UniversalControl (launchd relaunches it) at most once per 10 min.
@@ -114,7 +138,7 @@ uc_mem() {
 FIFO=$(mktemp -u "${TMPDIR:-/tmp}/uc-watchdog.XXXXXX")
 mkfifo "$FIFO"
 /usr/bin/log stream --style compact \
-    --predicate '(process == "UniversalControl" AND (category == "CONN" OR (category == "EVNT" AND eventMessage CONTAINS "REJECTED") OR (category == "CLinkClient" AND eventMessage BEGINSWITH "Activated: CLinkClient"))) OR (process == "sharingd" AND category == "Handoff" AND (eventMessage BEGINSWITH "Not wrapping key" OR eventMessage BEGINSWITH "Started advertising"))' > "$FIFO" &
+    --predicate '(process == "UniversalControl" AND (category == "CONN" OR category == "DISC" OR (category == "EVNT" AND eventMessage CONTAINS "REJECTED") OR (category == "CLinkClient" AND eventMessage BEGINSWITH "Activated: CLinkClient"))) OR (process == "sharingd" AND category == "Handoff" AND (eventMessage BEGINSWITH "Not wrapping key" OR eventMessage BEGINSWITH "Started advertising"))' > "$FIFO" &
 STREAM=$!
 exec 3< "$FIFO"
 rm -f "$FIFO"
@@ -125,7 +149,7 @@ while :; do
     if IFS= read -r -t 5 line <&3; then
         case "$line" in
             *"update connections:"*"-> []")
-                connecting_at=-9999
+                connecting_at=-9999; expire_at=-1; pre_at=-1
                 if [ "$state" != down ]; then
                     state=down; down_since=$SECONDS; log "down"
                 fi ;;
@@ -137,6 +161,13 @@ while :; do
             # would kill rapportd in the middle of the handshake.
             *"update connections:"*"-> ["*"(pending)]"|*"update connections:"*"-> ["*"(connecting)]")
                 connecting_at=$SECONDS ;;
+            # sharingd lost sight of the other Mac on Bluetooth. The link still
+            # works, but UC drops it in 45 s unless the Mac shows up again.
+            *"Scheduling Device Expiration"*)
+                [ "$state" != down ] && expire_at=$SECONDS ;;
+            *"Canceled Device Expiration"*)
+                [ $pre_at -ge 0 ] && log "other Mac seen again $((SECONDS - pre_at))s after the nudge, drop avoided"
+                expire_at=-1; pre_at=-1 ;;
             # The pointer crossed over but the other Mac refused it, so it
             # snapped back to this screen. Not a drop; logged for diagnosis.
             *"=== REJECTED ==="*)
@@ -182,7 +213,7 @@ while :; do
     # counter that was more than 100 behind.
     if { [ $ctr_back -ge 0 ] || [ $key_fails -ge $KEY_MAX ]; } && [ $((now - key_fix_prev)) -ge 600 ]; then
         killall sharingd 2>/dev/null
-        key_fix_prev=$key_fix_last; key_fix_last=$now; key_fails=0
+        key_fix_prev=$key_fix_last; key_fix_last=$now; key_fails=0; last_kick=$now
         if [ $ctr_back -ge 0 ]; then
             log "restart sharingd: Handoff key counter went back from $ctr_last to $ctr_back"
         else
@@ -191,6 +222,18 @@ while :; do
         fi
     fi
     ctr_back=-1
+
+    # UC's countdown is PRE seconds in and the other Mac is still unseen:
+    # restart sharingd alone, once per countdown. More than half of these
+    # countdowns end in a drop if left alone, and a new sharingd sees the
+    # other Mac within 15 s about two times in three. The link runs through
+    # rapportd, so it stays up meanwhile.
+    if [ $expire_at -ge 0 ] && [ $((now - expire_at)) -ge $PRE ] && [ $((now - last_kick)) -ge $NUDGE ]; then
+        killall sharingd 2>/dev/null
+        last_kick=$now; pre_at=$now
+        log "nudge (sharingd, other Mac unseen on Bluetooth for $((now - expire_at))s, link still up)"
+        expire_at=-1
+    fi
 
     # Link storm and memory checks, once a minute.
     if [ $((now - win_start)) -ge 60 ]; then
@@ -219,7 +262,13 @@ while :; do
             [ $((now - down_since)) -ge $GRACE ] && fix
         else
             i=$((tries - 1)); [ $i -gt 3 ] && i=3
-            [ $((now - last_fix)) -ge ${BACKOFF[$i]} ] && fix
+            if [ $((now - last_fix)) -ge ${BACKOFF[$i]} ]; then
+                fix
+            # Only after fix #1 (later the other Mac is probably asleep), and
+            # not once UC has seen the other Mac and started to reconnect.
+            elif [ $tries -eq 1 ] && [ $((now - last_kick)) -ge $NUDGE ] && [ $connecting_at -lt $last_kick ]; then
+                nudge
+            fi
         fi
     fi
 done
