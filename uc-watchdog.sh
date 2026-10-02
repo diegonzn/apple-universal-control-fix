@@ -1,21 +1,23 @@
 #!/bin/bash
 # uc-watchdog: keeps macOS Universal Control connected.
 #
-# Follows the UniversalControl log live and acts on three problems:
+# Follows the UniversalControl and sharingd logs live and acts on four
+# problems:
 #
 # 1. The peer Mac drops and does not come back within UC_GRACE seconds.
-#    Fix #1 restarts only rapportd (the Continuity discovery daemon). If the
-#    link is still down 20 s later, fix #2 also restarts sharingd, then it
-#    retries with growing waits (1, 2, 5, 10 min) so it does not hammer the
-#    system while the other Mac is asleep. sharingd is left alone on the
-#    first try because restarting it also breaks Handoff and Universal
-#    Clipboard for several minutes. A fix that comes due while UC is already
-#    reconnecting waits HOLD seconds, so it never severs a handshake.
+#    Fix: restart rapportd and sharingd (the Continuity daemons that do
+#    device discovery and BLE scanning), then retry with growing waits
+#    (1, 2, 5, 10 min) so it does not hammer the system while the other Mac
+#    is asleep. A fix that comes due while UC is already reconnecting waits
+#    HOLD seconds, so it never severs a handshake.
 #
-# 2. A "link storm": UniversalControl activates hundreds of rapport links
-#    per minute, usually because another Mac on the same Apple ID is nearby
-#    with Universal Control off. rapportd goes to 80% CPU and the pointer
-#    lags or refuses to cross. Fix: restart UniversalControl and rapportd.
+# 2. A "link storm": UniversalControl activates dozens to thousands of
+#    rapport links per minute. It piles up links with every rapportd
+#    restart and activates them all at once about 4 min later; past a few
+#    restarts rapportd goes to 80% CPU and the pointer lags or refuses to
+#    cross. Fix: every UC_EVERY-th fix also restarts UniversalControl,
+#    while the link is down anyway, so the pile never grows. If a storm
+#    still shows up, restart UniversalControl and rapportd.
 #
 # 3. UniversalControl bloated beyond UC_MEM_MAX MB (it leaks link objects
 #    during storms and gets slow). Fix: restart UniversalControl.
@@ -26,7 +28,8 @@
 #    "Not wrapping key as wrapping key is unavailable", and copy and paste
 #    stays broken until the counter catches up, which can take 15 min or
 #    more. Fix: restart sharingd once more; each start moves the counter
-#    100 or more ahead.
+#    100 or more ahead. The counter is read from sharingd's adverts, so
+#    this normally happens before the first failed key request.
 #
 # Runs as a per-user LaunchAgent (see install.sh). Needs no root.
 # https://github.com/diegonzn/apple-universal-control-fix
@@ -36,14 +39,16 @@ NOTIFY=${UC_NOTIFY:-1}
 LOG=${UC_LOG:-"$HOME/Library/Logs/uc-watchdog.log"}
 STORM_MAX=${UC_STORM_MAX:-60}   # link activations per minute that count as a storm
 MEM_MAX=${UC_MEM_MAX:-200}      # MB of UniversalControl memory that trigger a restart
-BACKOFF=(20 60 120 300 600)     # seconds to wait after fix #1, #2, #3, #4, #5+
+BACKOFF=(60 120 300 600)        # seconds to wait after fix #1, #2, #3, #4+
 HOLD=10                         # seconds a fix waits while UC is mid-handshake
 KEY_MAX=3                       # failed Handoff key requests in 2 min that mean a stuck clipboard
+UC_EVERY=5                      # every 5th rapportd restart also restarts UniversalControl
 UC_JOB="gui/$(id -u)/com.apple.ensemble"   # launchd job that runs UniversalControl
 
 state=unknown; down_since=0; last_fix=0; tries=0; connecting_at=-9999
-acts=0; win_start=$SECONDS; last_uc_restart=-9999; uc_pending=0
+acts=0; win_start=$SECONDS; last_uc_restart=-9999; uc_pending=0; rp_restarts=0
 key_fails=0; key_first=-9999; key_fix_last=-9999; key_fix_prev=-9999
+sd_pid=; ctr_last=-1; ctr_back=-1
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
@@ -65,18 +70,21 @@ notify() {
 
 # Only the first fix of an outage notifies, plus one heads-up when retries
 # slow down to every 10 min (the other Mac is probably off or asleep).
+#
+# UniversalControl piles up rapport links with every rapportd restart, so
+# every UC_EVERY-th one restarts it too. The link is down, so nobody notices.
 fix() {
-    tries=$((tries + 1))
-    if [ $tries -eq 1 ]; then
-        killall rapportd 2>/dev/null; what=rapportd
-    else
-        killall rapportd sharingd 2>/dev/null; what="rapportd+sharingd"
+    tries=$((tries + 1)); rp_restarts=$((rp_restarts + 1))
+    killall rapportd sharingd 2>/dev/null; what="rapportd+sharingd"
+    if [ $rp_restarts -ge $UC_EVERY ]; then
+        launchctl kickstart -k "$UC_JOB" 2>/dev/null
+        last_uc_restart=$SECONDS; rp_restarts=0; what="$what+UniversalControl"
     fi
     last_fix=$SECONDS
     log "fix #$tries ($what, down for $((last_fix - down_since))s)"
     case $tries in
         1) notify "Connection lost, reconnecting..." ;;
-        5) notify "Other Mac not responding (off or asleep?). Retrying quietly every 10 min." ;;
+        4) notify "Other Mac not responding (off or asleep?). Retrying quietly every 10 min." ;;
     esac
 }
 
@@ -87,7 +95,7 @@ restart_uc() {
     [ "$3" = with_rapportd ] && killall rapportd 2>/dev/null
     launchctl kickstart -k "$UC_JOB" 2>/dev/null
     last_uc_restart=$SECONDS; uc_pending=1
-    state=unknown; tries=0
+    state=unknown; tries=0; rp_restarts=0
     log "restart UniversalControl: $1"
     notify "$2"
 }
@@ -106,7 +114,7 @@ uc_mem() {
 FIFO=$(mktemp -u "${TMPDIR:-/tmp}/uc-watchdog.XXXXXX")
 mkfifo "$FIFO"
 /usr/bin/log stream --style compact \
-    --predicate '(process == "UniversalControl" AND (category == "CONN" OR (category == "EVNT" AND eventMessage CONTAINS "REJECTED") OR (category == "CLinkClient" AND eventMessage BEGINSWITH "Activated: CLinkClient"))) OR (process == "sharingd" AND category == "Handoff" AND eventMessage BEGINSWITH "Not wrapping key")' > "$FIFO" &
+    --predicate '(process == "UniversalControl" AND (category == "CONN" OR (category == "EVNT" AND eventMessage CONTAINS "REJECTED") OR (category == "CLinkClient" AND eventMessage BEGINSWITH "Activated: CLinkClient"))) OR (process == "sharingd" AND category == "Handoff" AND (eventMessage BEGINSWITH "Not wrapping key" OR eventMessage BEGINSWITH "Started advertising"))' > "$FIFO" &
 STREAM=$!
 exec 3< "$FIFO"
 rm -f "$FIFO"
@@ -143,6 +151,24 @@ while :; do
                     key_fails=0; key_first=$SECONDS
                 fi
                 key_fails=$((key_fails + 1)) ;;
+            # Every Handoff advert carries sharingd's key counter (bytes 2-3 of
+            # the payload, little endian). The first advert of a new sharingd
+            # shows whether it came back below the highest counter the old
+            # one had used. A gap of 2000 or more is a new key, not a restart.
+            *"Started advertising "*" as <"*)
+                pid=${line#*sharingd[}; pid=${pid%%:*}
+                hex=${line##* as <}
+                case "$hex" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+                    ctr=$((16#${hex:4:2}${hex:2:2}))
+                    if [ "$pid" = "$sd_pid" ]; then
+                        [ $ctr -gt $ctr_last ] && ctr_last=$ctr
+                    elif [ $ctr -le $ctr_last ] && [ $((ctr_last - ctr)) -lt 2000 ]; then
+                        ctr_back=$ctr
+                    else
+                        ctr_last=$ctr
+                    fi
+                    sd_pid=$pid ;;
+                esac ;;
         esac
     elif ! kill -0 $STREAM 2>/dev/null; then
         log "log stream ended, exiting so launchd restarts us"; exit 1
@@ -150,15 +176,21 @@ while :; do
 
     now=$SECONDS
 
-    # Universal Clipboard stuck: restart sharingd so its key counter jumps
-    # ahead of what the other Mac has seen. At most twice per 10 min; the
-    # second restart is for a counter that was more than 100 behind.
-    if [ $key_fails -ge $KEY_MAX ] && [ $((now - key_fix_prev)) -ge 600 ]; then
+    # Universal Clipboard stuck, or about to be because the key counter went
+    # back: restart sharingd so the counter jumps ahead of what the other
+    # Mac has seen. At most twice per 10 min; the second restart is for a
+    # counter that was more than 100 behind.
+    if { [ $ctr_back -ge 0 ] || [ $key_fails -ge $KEY_MAX ]; } && [ $((now - key_fix_prev)) -ge 600 ]; then
         killall sharingd 2>/dev/null
         key_fix_prev=$key_fix_last; key_fix_last=$now; key_fails=0
-        log "restart sharingd: Universal Clipboard stuck, $KEY_MAX Handoff key requests failed"
-        notify "Copy and paste between the Macs was stuck. Restarting sharingd."
+        if [ $ctr_back -ge 0 ]; then
+            log "restart sharingd: Handoff key counter went back from $ctr_last to $ctr_back"
+        else
+            log "restart sharingd: Universal Clipboard stuck, $KEY_MAX Handoff key requests failed"
+            notify "Copy and paste between the Macs was stuck. Restarting sharingd."
+        fi
     fi
+    ctr_back=-1
 
     # Link storm and memory checks, once a minute.
     if [ $((now - win_start)) -ge 60 ]; then
@@ -186,7 +218,7 @@ while :; do
         if [ $tries -eq 0 ]; then
             [ $((now - down_since)) -ge $GRACE ] && fix
         else
-            i=$((tries - 1)); [ $i -gt 4 ] && i=4
+            i=$((tries - 1)); [ $i -gt 3 ] && i=3
             [ $((now - last_fix)) -ge ${BACKOFF[$i]} ] && fix
         fi
     fi
