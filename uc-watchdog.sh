@@ -40,6 +40,19 @@
 #    sharingd alone, while the link is still up, so a new one gets a
 #    chance to see it before the 45 s are over.
 #
+# 6. The link configuration wiped by a failed push. After the link between
+#    the Macs fails (TCP timeout or the other Mac closing it), UC rebuilds
+#    it within 2 s and waits for the pointer to be pushed through the edge.
+#    Starting that push empties UC's link configuration (the saved
+#    "iMac left = MacBook right" link), and only a push the other Mac
+#    accepts writes it back. If the push is refused or let go early, the
+#    configuration stays empty, and with no configured link UC never
+#    reconnects by itself, however often the daemons restart. Fix: keep a
+#    copy of the configuration while connected; when it goes empty and the
+#    link is still down CFG_WAIT seconds later, put the copy back, restart
+#    UniversalControl so it loads it, and restart sharingd so the other
+#    Mac is sighted afresh, which is what makes a configured link reconnect.
+#
 # Runs as a per-user LaunchAgent (see install.sh). Needs no root.
 # https://github.com/diegonzn/apple-universal-control-fix
 
@@ -51,16 +64,21 @@ MEM_MAX=${UC_MEM_MAX:-200}      # MB of UniversalControl memory that trigger a r
 BACKOFF=(60 120 300 600)        # seconds to wait after fix #1, #2, #3, #4+
 HOLD=10                         # seconds a fix waits while UC is mid-handshake
 NUDGE=20                        # seconds after a sharingd restart before restarting it again
+FLIP_MAX=20                     # input source switches per minute that count as a tug-of-war
 PRE=25                          # seconds into UC's 45 s countdown before restarting sharingd
 KEY_MAX=3                      # failed Handoff key requests in 2 min that mean a stuck clipboard
 UC_EVERY=5                      # every 5th rapportd restart also restarts UniversalControl
 UC_JOB="gui/$(id -u)/com.apple.ensemble"   # launchd job that runs UniversalControl
+CFG_DOMAIN=com.apple.universalcontrol      # per-host defaults domain that holds the link configuration
+CFG_COPY=${UC_CFG_COPY:-"$HOME/.local/share/uc-watchdog/configuration.plist"}
+CFG_WAIT=8                      # seconds a push gets to finish before the configuration is restored
 
 state=unknown; down_since=0; last_fix=0; last_kick=-9999; tries=0; connecting_at=-9999
 acts=0; win_start=$SECONDS; last_uc_restart=-9999; uc_pending=0; rp_restarts=0
 key_fails=0; key_first=-9999; key_fix_last=-9999; key_fix_prev=-9999
 sd_pid=; ctr_last=-1; ctr_back=-1
-expire_at=-1; pre_at=-1
+expire_at=-1; pre_at=-1; flips=0
+cfg_save_at=-1; cfg_empty_at=-1; cfg_restored=0
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
@@ -138,7 +156,7 @@ uc_mem() {
 FIFO=$(mktemp -u "${TMPDIR:-/tmp}/uc-watchdog.XXXXXX")
 mkfifo "$FIFO"
 /usr/bin/log stream --style compact \
-    --predicate '(process == "UniversalControl" AND (category == "CONN" OR category == "DISC" OR (category == "EVNT" AND eventMessage CONTAINS "REJECTED") OR (category == "CLinkClient" AND eventMessage BEGINSWITH "Activated: CLinkClient"))) OR (process == "sharingd" AND category == "Handoff" AND (eventMessage BEGINSWITH "Not wrapping key" OR eventMessage BEGINSWITH "Started advertising"))' > "$FIFO" &
+    --predicate '(process == "UniversalControl" AND (category == "CONN" OR category == "DISC" OR (category == "EVNT" AND (eventMessage CONTAINS "REJECTED" OR eventMessage BEGINSWITH "Current Source Device")) OR (category == "CLinkClient" AND eventMessage BEGINSWITH "Activated: CLinkClient") OR (category == "SYNC" AND eventMessage BEGINSWITH "Configuration Changed"))) OR (process == "sharingd" AND category == "Handoff" AND (eventMessage BEGINSWITH "Not wrapping key" OR eventMessage BEGINSWITH "Started advertising"))' > "$FIFO" &
 STREAM=$!
 exec 3< "$FIFO"
 rm -f "$FIFO"
@@ -155,12 +173,21 @@ while :; do
                 fi ;;
             *"update connections:"*"-> ["*"(connected)]")
                 [ "$state" = down ] && log "reconnected after $((SECONDS - down_since))s"
-                state=up; tries=0; uc_pending=0 ;;
-            # UC found the other Mac again and is reconnecting. This very line
-            # wakes the loop, so without the hold a fix that is already due
-            # would kill rapportd in the middle of the handshake.
-            *"update connections:"*"-> ["*"(pending)]"|*"update connections:"*"-> ["*"(connecting)]")
+                state=up; tries=0; uc_pending=0; cfg_empty_at=-1; cfg_restored=0
+                # Connected means the link configuration is good: copy it
+                # once UC has written it out (it does so within 2 s).
+                cfg_save_at=$((SECONDS + 3)) ;;
+            # UC found the other Mac again and is reconnecting, or the pointer
+            # is being pushed through the edge to reconnect by hand (glue).
+            # This very line wakes the loop, so without the hold a fix that is
+            # already due would kill rapportd in the middle of the handshake.
+            *"update connections:"*"-> ["*"(pending)]"|*"update connections:"*"-> ["*"(connecting)]"|*"update connections:"*"-> ["*"(glue receiving)]")
                 connecting_at=$SECONDS ;;
+            # The other Mac is back after it had expired. UC starts to connect
+            # right after this line, but logs "pending" only once the link is
+            # ready, which takes a second or more after a rapportd restart.
+            *"Device Available"*)
+                [ "$state" = down ] && connecting_at=$SECONDS ;;
             # sharingd lost sight of the other Mac on Bluetooth. The link still
             # works, but UC drops it in 45 s unless the Mac shows up again.
             *"Scheduling Device Expiration"*)
@@ -170,8 +197,19 @@ while :; do
                 expire_at=-1; pre_at=-1 ;;
             # The pointer crossed over but the other Mac refused it, so it
             # snapped back to this screen. Not a drop; logged for diagnosis.
+            # The link configuration went empty: a push through the edge
+            # just started (see problem 6). It comes back with the link
+            # when the push succeeds, which also logs "(connected)".
+            *"Configuration Changed:"*"-> "*":[]")
+                cfg_empty_at=$SECONDS ;;
+            *"Configuration Changed:"*"-> "*":["*"]")
+                cfg_empty_at=-1 ;;
             *"=== REJECTED ==="*)
                 log "bounce: other Mac rejected the pointer, it came back" ;;
+            # The keyboard or pointing device in use changed from one Mac to
+            # the other. Each time, UC gives the pointer back to that Mac.
+            *"Current Source Device:"*)
+                flips=$((flips + 1)) ;;
             # One rapport link activation. A few per minute is normal.
             *"Activated: CLinkClient"*)
                 acts=$((acts + 1)) ;;
@@ -235,8 +273,36 @@ while :; do
         expire_at=-1
     fi
 
+    # Keep a copy of the link configuration while connected (problem 6).
+    if [ $cfg_save_at -ge 0 ] && [ $now -ge $cfg_save_at ]; then
+        cfg_save_at=-1
+        defaults -currentHost export "$CFG_DOMAIN" "$CFG_COPY" 2>/dev/null
+    fi
+
+    # The configuration has been empty for CFG_WAIT seconds and the link
+    # is still down: the push failed. Put the copy back and let a new
+    # UniversalControl load it; a sharingd restart then gets the other Mac
+    # sighted afresh so the configured link reconnects. Once per outage.
+    if [ "$state" = down ] && [ $cfg_empty_at -ge 0 ] && [ $cfg_restored = 0 ] &&
+       [ $((now - cfg_empty_at)) -ge $CFG_WAIT ] && [ -s "$CFG_COPY" ]; then
+        cfg_restored=1; cfg_empty_at=-1
+        if defaults -currentHost import "$CFG_DOMAIN" "$CFG_COPY" 2>/dev/null; then
+            launchctl kickstart -k "$UC_JOB" 2>/dev/null
+            killall sharingd 2>/dev/null
+            last_uc_restart=$SECONDS; last_kick=$SECONDS; rp_restarts=0
+            log "restore link configuration (emptied by a failed push) and restart UniversalControl+sharingd, down for $((now - down_since))s"
+        else
+            log "could not restore link configuration from $CFG_COPY"
+        fi
+    fi
+
     # Link storm and memory checks, once a minute.
     if [ $((now - win_start)) -ge 60 ]; then
+        # Input on both Macs at once: the pointer keeps jumping back to the
+        # Mac whose keyboard or trackpad was touched last. Not a link
+        # problem, so it is only logged.
+        [ $flips -ge $FLIP_MAX ] && log "tug-of-war: input source switched between the Macs $flips times in 60s"
+        flips=0
         if [ $acts -ge $STORM_MAX ]; then
             restart_uc "link storm, $acts link activations in 60s" \
                 "Link storm detected ($acts links/min). Restarting Universal Control." with_rapportd

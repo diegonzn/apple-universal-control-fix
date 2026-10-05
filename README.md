@@ -29,8 +29,9 @@ Restarting those two daemons by hand works, but you have to notice the drop, ope
 - If UC reconnects on its own within the **grace period** (5 s by default), it does nothing.
 - If not, it restarts `rapportd` and `sharingd` and shows a notification (see [Why both daemons are restarted at once](#why-both-daemons-are-restarted-at-once)).
 - If the link is still down 20 s later, it restarts `sharingd` alone, and once more 20 s after that (a `nudge`, see [Why some reconnects take 20 to 40 seconds](#why-some-reconnects-take-20-to-40-seconds)).
+- If the link itself failed and a push through the edge then failed, which wipes UC's saved link configuration, it puts a copy of that configuration back and restarts `UniversalControl` and `sharingd`, so UC reconnects on its own again (see [When the link itself fails](#when-the-link-itself-fails)).
 - If the link is still down, it retries after **1, 2, 5 and then every 10 minutes**, so it does not hammer the system while the other Mac is asleep or away. Retries are silent: you get one notification when the link drops and one more if the other Mac still has not answered after about 8 minutes (usually because it is off or asleep).
-- If UC is already reconnecting (`pending` or `connecting`) when a fix comes due, the fix waits up to 10 s, because restarting `rapportd` in the middle of the handshake severs it and makes the outage longer.
+- If UC is already reconnecting (`pending` or `connecting`), the other Mac has just shown up again, or you are pushing the pointer through the edge to reconnect by hand when a fix comes due, the fix waits up to 10 s, because restarting `rapportd` in the middle of the handshake severs it and makes the outage longer.
 - Every fifth fix also restarts `UniversalControl`, which otherwise piles up links with each `rapportd` restart until it gets slow or refuses to cross. It also watches for that state directly and for memory bloat (see [Link storms and memory](#link-storms-and-memory)).
 - If a restarted `sharingd` comes back in a state that breaks copy and paste between the Macs, it restarts `sharingd` once more, which unsticks it (see [Universal Clipboard stuck after a sharingd restart](#universal-clipboard-stuck-after-a-sharingd-restart)).
 - It logs every drop, fix and reconnection with timestamps to `~/Library/Logs/uc-watchdog.log`.
@@ -86,6 +87,8 @@ A `bounce` line means the pointer crossed to the other Mac but that Mac refused 
 /usr/bin/log stream --style compact --predicate 'process == "UniversalControl" AND category IN {"EVNT","CONN"}'
 ```
 
+A `tug-of-war: input source switched between the Macs 133 times in 60s` line means both Macs reported keyboard or pointer input in turns, 20 times or more in a minute. UC lets one Mac at a time be the input source and gives the pointer back to that Mac on every switch, so the pointer keeps jumping back while this goes on. The link is fine, so the watchdog only logs it. What produced the input on the other Mac (its own keyboard or trackpad, or software that posts events) is only logged there.
+
 Check that it is running:
 
 ```bash
@@ -124,6 +127,8 @@ The script matches these lines from `UniversalControl` (categories `CONN` and `D
 | `... update connections: [XXXXXXXX (connecting)] -> [XXXXXXXX (connected)]` | The peer is back: reset |
 | `IDS XXXXXXXX: Scheduling Device Expiration in 45.000s` | The peer is no longer seen on Bluetooth: a drop follows in 45 s |
 | `IDS XXXXXXXX: Canceled Device Expiration` | The peer was seen again: no drop |
+| `IDS XXXXXXXX: Device Available` | The peer is back after expiring: UC connects next, hold any fix |
+| `Sending glue, update connections: [] -> [XXXXXXXX (glue receiving)]` | The pointer is being pushed through the edge to reconnect: hold any fix |
 
 Every fix is `killall rapportd sharingd`. Both daemons run as your user, and launchd restarts them at once. `log stream` feeds a FIFO so the loop can read with a timeout and detect if the stream dies (bash 3.2's `read -t` cannot tell a timeout from EOF). If the stream dies, the script exits and launchd starts it again.
 
@@ -137,6 +142,18 @@ For a few days fix #1 restarted only `rapportd`, and `sharingd` was added from f
 | `rapportd` only (29 Sep to 2 Oct) | 91 | 55 (60 %), the slowest in 14 s | 36 |
 
 The two rows are different days, so this is not a controlled test, but the gap is wide. With `rapportd` alone, a drop either came back within 14 s or needed the second fix, and those outages usually ran 30 to 120 s. Now that the watchdog repairs the clipboard problem by itself, both daemons are restarted on the first fix again.
+
+### When the link itself fails
+
+Most drops start on Bluetooth: `sharingd` stops seeing the other Mac, UC counts 45 s and drops it. A few start on the link instead. The TCP streams between the Macs time out or are closed (`### Receive failed: ETIMEDOUT`, `ECONNRESET` or `Read EOF`), UC logs `Connection severed`, and no countdown was running, so `sharingd` still sees the other Mac. 5 of the 68 drops between 1 Oct and the morning of 5 Oct were of this kind, and they tend to be the long ones.
+
+UC handles these differently. Within 2 s it has a new link (`Connection Ready`), and then it waits for the pointer to be pushed through the edge again, as on a first connection (`Sending glue`). The restarts still end in a reconnection, after a minute or three (72 s, 47 s and 201 s on 5 Oct), because the saved link configuration (`Configuration Changed: ...:[iMac/left=right/MacBook]`) is still there and a fresh sighting of the other Mac makes UC reconnect to a configured link.
+
+Unless a push failed first. Starting a push empties that configuration (`Configuration Changed: 9A1702C2:[...] -> 71F2473C:[]`, 5 ms before `Sending glue`), and only a push the other Mac accepts writes it back. A push it refuses (`TargetReply status=2`) or that lets go of the edge early (`agentExitedHotZone`) leaves it empty, and with nothing configured no restart reconnects anything: on 5 Oct that cost 6 min 51 s at 13:51 and 5 min 36 s at 17:17, both ended by a later push that the other Mac accepted.
+
+So the watchdog keeps a copy of the configuration (`defaults -currentHost export com.apple.universalcontrol`) every time UC connects, and when the configuration goes empty while the link is down and stays empty for 8 s, it imports the copy back, restarts `UniversalControl` so it loads it, and restarts `sharingd` so the other Mac is sighted afresh. The log line is `restore link configuration (emptied by a failed push) and restart UniversalControl+sharingd`. This was added on 5 Oct and has only been checked in simulation; whether the other Mac keeps its own emptied copy of the configuration and wins the merge is the open question, and the next failed push will answer it.
+
+Two lines start the 10 s hold besides `pending` and `connecting`, because fixes were cutting reconnections that UC had not yet logged as `pending`. On 2 Oct a fix came 9 ms after `Sending glue`. On 5 Oct fix #2 came 25 ms after `Device Available`. In both cases that line was what woke the watchdog's loop.
 
 ### Universal Clipboard stuck after a sharingd restart
 
@@ -211,6 +228,7 @@ The cost is more `sharingd` restarts: about 10 an hour on that afternoon, 5 or 6
 ## Things that did not help
 
 - **`killall universalcontrold`**: on Monterey that process does not exist. The process is called `UniversalControl`. Restarting it does not help a normal drop; it is only needed after a link storm or when it has bloated (see above).
+- **Restarting `rapportd` and `UniversalControl` but not `sharingd` after a link failure**: it brings UC back within 2 s when the Macs are connected (12 of 12 link storm restarts), so it was tried as the first fix for [link failures](#when-the-link-itself-fails) on 5 Oct. It ran twice. The new `UniversalControl` rebuilt the link and waited for a push like the old one: one outage ended 47 s later, after `sharingd` was restarted too, and the other only with a push by hand.
 - **`killall useractivityd`**: it ignores the signal (same PID before and after), so it has no effect.
 - **Software KVMs (Barrier, Synergy)** as a replacement: problems with Accessibility (TCC) permissions, SSL certificates and mDNS on machines with several network interfaces. Not worth it.
 
@@ -227,8 +245,10 @@ The cost is more `sharingd` restarts: about 10 an hour on that afternoon, 5 or 6
 | FR-16 | Between the first and the second fix, restart `sharingd` alone 20 s after its last restart, unless UC has logged a `pending` or `connecting` peer since then. |
 | FR-17 | When UC schedules a device expiration and has not canceled it 25 s later, restart `sharingd` alone, once per countdown and not within 20 s of another `sharingd` restart; log whether the drop was avoided. |
 | FR-15 | On every fifth `rapportd` restart since `UniversalControl` started, restart `UniversalControl` in the same fix. |
-| FR-13 | Hold any fix for 10 s after UC logs a `pending` or `connecting` peer, so a fix never severs a reconnection in progress. |
+| FR-13 | Hold any fix for 10 s after UC logs a `pending`, `connecting` or `glue receiving` peer, or `Device Available` while down, so a fix never severs a reconnection in progress. |
 | FR-11 | Count rapport link activations per minute; above `UC_STORM_MAX`, restart `rapportd` and `UniversalControl`, at most once every 10 min. |
+| FR-20 | Export the `com.apple.universalcontrol` per-host defaults 3 s after every connect; when UC logs `Configuration Changed: ... -> X:[]` while down and nothing restores it within 8 s, import the copy, restart `UniversalControl` and `sharingd`, once per outage. |
+| FR-19 | Count input source switches (`Current Source Device`) per minute; at 20 or more, log a `tug-of-war` line and take no action. |
 | FR-12 | Check `UniversalControl` memory once a minute; above `UC_MEM_MAX` MB, restart it, at most once every 10 min. |
 | FR-14 | Restart `sharingd` when a new `sharingd` process advertises a Handoff key counter at or below the highest one seen before, or after 3 failed Handoff key requests within 2 min; at most twice every 10 min in total. |
 | FR-5 | Reset the retry counter once UC reports a connected peer. |
@@ -247,9 +267,11 @@ The cost is more `sharingd` restarts: about 10 an hour on that afternoon, 5 or 6
 | AC-3 | **Given** UC is connected, **when** the peer stays down for 5 s, **then** the log shows `fix #1 (rapportd+sharingd, ...)` and both daemons get new PIDs. |
 | AC-4 | **Given** fix #1 did not bring UC back, **when** the peer stays down, **then** fixes #2, #3 and #4 follow about 1, 2 and 5 min after the previous one, and later ones every 10 min. |
 | AC-12 | **Given** four fixes have happened since `UniversalControl` started, **when** the fifth one happens, **then** the log shows `fix #N (rapportd+sharingd+UniversalControl, ...)` and `UniversalControl` gets a new PID. |
-| AC-10 | **Given** a fix is due, **when** UC logs a `pending` or `connecting` peer and connects within 10 s, **then** the log shows `reconnected` and no further `fix`; if it does not connect, the fix happens 10 s after that line. |
+| AC-10 | **Given** a fix is due, **when** UC logs a `pending`, `connecting` or `glue receiving` peer or `Device Available` and connects within 10 s, **then** the log shows `reconnected` and no further `fix`; if it does not connect, the fix happens 10 s after that line. |
 | AC-8 | **Given** UC is connected, **when** `UniversalControl` logs more than `UC_STORM_MAX` `Activated: CLinkClient` lines within a minute, **then** the log shows `restart UniversalControl: link storm, ...`, `UniversalControl` and `rapportd` get new PIDs, and this does not repeat within 10 min. |
 | AC-9 | **Given** UC is connected, **when** `UniversalControl` uses more than `UC_MEM_MAX` MB, **then** the log shows `restart UniversalControl: memory ...` and the new process uses under 50 MB. |
+| AC-15 | **Given** UC is connected, **when** `UniversalControl` logs 20 or more `Current Source Device` lines within a minute, **then** the log shows `tug-of-war: input source switched between the Macs N times in 60s` and no process is restarted. |
+| AC-16 | **Given** the link failed and a copy of the configuration exists, **when** UC logs `Configuration Changed: ... -> X:[]` and no `(connected)` follows within 8 s, **then** the log shows `restore link configuration ...`, `UniversalControl` and `sharingd` get new PIDs, and the per-host defaults hold the copied `ConfigurationID`. |
 | AC-11 | **Given** `sharingd` logs `Not wrapping key as wrapping key is unavailable` 3 times within 2 min, **when** the third line arrives, **then** the log shows `restart sharingd: Universal Clipboard stuck, ...` and `sharingd` gets a new PID; this happens at most twice within 10 min. |
 | AC-13 | **Given** `sharingd` advertised with counter N and was then restarted, **when** the new process first advertises with a counter at or below N, **then** the log shows `restart sharingd: Handoff key counter went back from N to ...` and `sharingd` gets a new PID. |
 | AC-5 | **Given** a fix happened, **when** UC reconnects, **then** the log shows `reconnected after Ns` and the next drop starts again from `fix #1`. |
