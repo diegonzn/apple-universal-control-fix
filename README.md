@@ -87,7 +87,7 @@ A `bounce` line means the pointer crossed to the other Mac but that Mac refused 
 /usr/bin/log stream --style compact --predicate 'process == "UniversalControl" AND category IN {"EVNT","CONN"}'
 ```
 
-A `tug-of-war: input source switched between the Macs 133 times in 60s` line means both Macs reported keyboard or pointer input in turns, 20 times or more in a minute. UC lets one Mac at a time be the input source and gives the pointer back to that Mac on every switch, so the pointer keeps jumping back while this goes on. The link is fine, so the watchdog only logs it. What produced the input on the other Mac (its own keyboard or trackpad, or software that posts events) is only logged there.
+A `tug-of-war: input source switched between the Macs 133 times in 60s` line means both Macs reported keyboard or pointer input in turns, 20 times or more in a minute. UC lets one Mac at a time be the input source and gives the pointer back to that Mac on every switch, so the pointer keeps jumping back while this goes on. The link is fine, so the watchdog only logs it. What produced the input on the other Mac (its own keyboard or trackpad, or software that posts events) is only logged there. The one case found so far is a closed MacBook whose trackpad stays live: see [Possible bug: a closed MacBook that macOS still sees as open](#possible-bug-a-closed-macbook-that-macos-still-sees-as-open).
 
 Check that it is running:
 
@@ -225,6 +225,45 @@ So a countdown that reaches 25 s ends in a drop more often than not (18 of 33). 
 
 The cost is more `sharingd` restarts: about 10 an hour on that afternoon, 5 or 6 of which the following drop would have caused anyway. Each one can trigger the clipboard repair described in [Universal Clipboard stuck after a sharingd restart](#universal-clipboard-stuck-after-a-sharingd-restart). `sharingd` was restarted by itself with the link up only twice before this was added (the link stayed up once and blinked for half a second the other time), so how many drops it really avoids is not measured yet. The log says which: count the `drop avoided` lines against the `link still up` ones.
 
+## Possible bug: a closed MacBook that macOS still sees as open
+
+Found on 5 and 6 Oct 2026 on the other Mac of this setup: a MacBook Pro 14" M3 (Mac15,3) on macOS 27.0.1, used with the lid shut and an HDMI monitor, driven only from the iMac. This is not a link problem and the watchdog cannot fix it. It is written down here because it is what the `tug-of-war` lines in this log turned out to be.
+
+**What is wrong.** macOS on the MacBook never notices that the lid is shut:
+
+- `ioreg -r -k AppleClamshellState -d 4 | grep AppleClamshellState` says `No` with the lid shut.
+- `pmset -g log` holds no lid event since 29 Sep, as far back as it goes, and the kernel logged nothing when the lid was opened and shut as a test (the light sensor went from 0 to 15 lux and back, so the lid did move).
+- So the built-in display stays on under the lid, mirrored with the HDMI monitor, and the built-in keyboard and trackpad stay live. With a lid that is detected, macOS turns all three off.
+
+**Why the pointer bounces.** Under the shut lid the trackpad reports touches nobody makes: contacts of about 10 ms with 2 to 4 "fingers", 1000 to 3800 events a minute, in bursts of 3 to 7 minutes. `UniversalControl` on the MacBook logs `Local user activity reported` for them and claims to be the input source; the iMac claims it back on the next mouse move. That is 100 to 200 `Current Source Device` switches a minute, a `tug-of-war` line here, and a pointer that keeps jumping back. Opening the lid stops the touches at once. Three bursts were matched to the minute with three tug-of-war episodes.
+
+**Hardware or macOS?** Not known yet, which is why this is a possible bug. That MacBook was set up on 15 Sep 2026 straight onto macOS 27.0 (27.0.1 since 1 Oct), so there is no log of its lid working on an older version. It is not a setting: the kernel logs `PMRD: clamshell closed 0, disabled 0/0`, there are no profiles, and nothing in `pmset` or NVRAM touches the lid. A test that tells the two apart, not done yet: shut the Mac down, unplug everything, close the lid, open it. The firmware starts the Mac when a working sensor sees the lid open, without macOS.
+
+**How to check for it.** On the Mac that is closed, while the pointer is bouncing:
+
+```bash
+ioreg -r -k AppleClamshellState -d 4 | grep AppleClamshellState
+/usr/bin/log show --last 2m --info --debug --predicate 'process == "WindowServer" AND subsystem == "com.apple.Multitouch" AND eventMessage CONTAINS "Dispatching digitizer event"' | wc -l
+```
+
+`No` with the lid shut, plus hundreds of lines from the second command, is this problem.
+
+**Workaround in use.** Turn on Mouse Keys on the MacBook with its option to ignore the built-in trackpad (System Settings, Accessibility, Pointer Control, Mouse Keys, then the info button). From that moment the trackpad delivers no events at all, and typing on the MacBook from the iMac's keyboard through UC stays normal. What it costs:
+
+- Turning it on shows a confirmation that only accepts a click made with Mouse Keys (the `I` key, or `5` on a numeric keypad). A normal click does nothing, and if it is not confirmed within some seconds it cancels and turns Mouse Keys off again. If the window stays behind, force-quitting System Settings removes it and leaves Mouse Keys on.
+- On the MacBook's own keyboard the keys 7 8 9 U I O J K L M then move the pointer, so it has to be turned off to use the MacBook by itself.
+- A script cannot turn it on or off: `cfprefsd` rejects writes to `com.apple.universalaccess` unless the process has Full Disk Access. Pressing Option five times, the built-in toggle, did nothing here.
+- Not yet seen: whether it stays on, without the confirmation, after a shutdown.
+
+**What did not stop the touches**, each measured while a burst was running:
+
+- "Ignore built-in trackpad when mouse or wireless trackpad is present" (`USBMouseStopsTrackpad`). The mice that UC mirrors from the other Mac do not count as a mouse. A real mouse plugged into the MacBook was not tried.
+- A virtual mouse made with `IOHIDUserDeviceCreateWithProperties`, to make that setting apply: refused, also under `sudo` (it needs an Apple entitlement).
+- Seizing the trackpad's HID devices (`kIOHIDOptionsTypeSeizeDevice`): the seize is granted and the touches go on.
+- Powering the trackpad down with `MTDevicePowerSetEnabled`: not supported on this model.
+- Disconnecting the built-in display in software, which is what BetterDisplay does: a full burst started 2.5 min after the lid was shut with the panel off, so the lit panel is not the cause. Switching the panel back on that way also failed (error 1001), so it is no way to keep the panel dark either.
+- Hammerspoon or any event tap: they sit above the layer where UC notices the activity.
+
 ## Things that did not help
 
 - **`killall universalcontrold`**: on Monterey that process does not exist. The process is called `UniversalControl`. Restarting it does not help a normal drop; it is only needed after a link storm or when it has bloated (see above).
@@ -304,6 +343,8 @@ captured while a disconnect happens.
 **Does it fix Sidecar or AirDrop?** It is built and tested for Universal Control only. Restarting `sharingd` can also wake up AirDrop and Handoff, but that is a side effect.
 
 **Copy and paste between the Macs stopped working right after a fix.** `sharingd` came back with a Handoff key counter lower than the one it was using (see [Universal Clipboard stuck after a sharingd restart](#universal-clipboard-stuck-after-a-sharingd-restart)). The watchdog normally notices it on the first advertisement of the new `sharingd` and restarts it at once; failing that, it does so after the other Mac has asked for the key three times, usually within a minute of your first copy. Look for a `restart sharingd` line in the log. To do it by hand: `killall sharingd`.
+
+**The pointer keeps jumping back to this Mac although the link is up.** Look for `tug-of-war` lines in the log. If there are any, the other Mac is reporting input of its own. On a MacBook that is used closed, check whether macOS knows the lid is shut: see [Possible bug: a closed MacBook that macOS still sees as open](#possible-bug-a-closed-macbook-that-macos-still-sees-as-open).
 
 ## License
 
