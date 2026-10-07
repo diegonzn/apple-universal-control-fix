@@ -27,7 +27,9 @@ while read -r line; do
   # log stream first prints a header that quotes the predicate (and so contains every word
   # we filter on). Real log lines start with a timestamp; act only on those.
   [[ "$line" == 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ * ]] || continue
-  sleep 1
+  # The dialog has reverted the switch as soon as 1.2 s after this line (seen 2026-10-07
+  # 11:46), so leave only a short pause for the preference write to land.
+  sleep 0.3
   pkill -9 -x "System Settings"
   # Match the extension by its bundle path, not its bare name: the bare name also appears
   # in our own log stream command line and would kill the stream.
