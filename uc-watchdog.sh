@@ -148,6 +148,22 @@ verify_sharingd() {
     fi
 }
 
+# Create the backup directory even when the optional notifier is unavailable.
+# Export to a temporary file so a failed export cannot damage the last copy.
+save_link_configuration() {
+    local tmp
+    if ! mkdir -p "$(dirname "$CFG_COPY")" || ! tmp=$(mktemp "${CFG_COPY}.XXXXXX"); then
+        log "could not create link configuration backup at $CFG_COPY"
+        return 1
+    fi
+    if defaults -currentHost export "$CFG_DOMAIN" "$tmp" 2>/dev/null && [ -s "$tmp" ] && mv -f "$tmp" "$CFG_COPY"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    log "could not save link configuration to $CFG_COPY"
+    return 1
+}
+
 # Only the first fix of an outage notifies, plus one heads-up when retries
 # slow down to every 10 min (the other Mac is probably off or asleep).
 #
@@ -188,7 +204,7 @@ restart_uc() {
     [ "$3" = with_rapportd ] && killall rapportd 2>/dev/null
     launchctl kickstart -k "$UC_JOB" 2>/dev/null
     last_uc_restart=$SECONDS; uc_pending=1
-    state=unknown; tries=0; rp_restarts=0
+    state=unknown; tries=0; rp_restarts=0; cfg_save_at=-1
     log "restart UniversalControl: $1"
     notify "$2"
 }
@@ -218,7 +234,7 @@ while :; do
     if IFS= read -r -t 5 line <&3; then
         case "$line" in
             *"update connections:"*"-> []")
-                connecting_at=-9999; expire_at=-1; pre_at=-1
+                connecting_at=-9999; expire_at=-1; pre_at=-1; cfg_save_at=-1
                 if [ "$state" != down ]; then
                     state=down; down_since=$SECONDS; log "down"
                 fi ;;
@@ -252,7 +268,7 @@ while :; do
             # just started (see problem 6). It comes back with the link
             # when the push succeeds, which also logs "(connected)".
             *"Configuration Changed:"*"-> "*":[]")
-                cfg_empty_at=$SECONDS ;;
+                cfg_empty_at=$SECONDS; cfg_save_at=-1 ;;
             *"Configuration Changed:"*"-> "*":["*"]")
                 cfg_empty_at=-1 ;;
             *"=== REJECTED ==="*)
@@ -334,7 +350,9 @@ while :; do
     # Keep a copy of the link configuration while connected (problem 6).
     if [ $cfg_save_at -ge 0 ] && [ $now -ge $cfg_save_at ]; then
         cfg_save_at=-1
-        defaults -currentHost export "$CFG_DOMAIN" "$CFG_COPY" 2>/dev/null
+        if [ "$state" = up ] && [ $cfg_empty_at -lt 0 ]; then
+            save_link_configuration
+        fi
     fi
 
     # The configuration has been empty for CFG_WAIT seconds and the link
@@ -377,7 +395,7 @@ while :; do
     # After we restart UniversalControl it must reconnect within 2 min,
     # otherwise treat it as a drop so the normal fix path takes over.
     if [ $uc_pending = 1 ] && [ $((now - last_uc_restart)) -ge 120 ] && [ "$state" != up ]; then
-        uc_pending=0; state=down; down_since=$now
+        uc_pending=0; state=down; down_since=$now; cfg_save_at=-1
         log "down (no reconnect within 120s after restarting UniversalControl)"
     fi
 
