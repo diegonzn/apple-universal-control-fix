@@ -69,6 +69,8 @@ PRE=25                          # seconds into UC's 45 s countdown before restar
 KEY_MAX=3                      # failed Handoff key requests in 2 min that mean a stuck clipboard
 UC_EVERY=5                      # every 5th rapportd restart also restarts UniversalControl
 UC_JOB="gui/$(id -u)/com.apple.ensemble"   # launchd job that runs UniversalControl
+SHARING_JOB="gui/$(id -u)/com.apple.sharingd"
+SHARING_WAIT=5                  # seconds to allow sharingd to exit and relaunch
 CFG_DOMAIN=com.apple.universalcontrol      # per-host defaults domain that holds the link configuration
 CFG_COPY=${UC_CFG_COPY:-"$HOME/.local/share/uc-watchdog/configuration.plist"}
 CFG_WAIT=8                      # seconds a push gets to finish before the configuration is restored
@@ -79,6 +81,7 @@ key_fails=0; key_first=-9999; key_fix_last=-9999; key_fix_prev=-9999
 sd_pid=; ctr_last=-1; ctr_back=-1
 expire_at=-1; pre_at=-1; flips=0
 cfg_save_at=-1; cfg_empty_at=-1; cfg_restored=0
+sharing_old_pid=; sharing_verify_at=-1; sharing_escalated=0
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
@@ -98,6 +101,46 @@ notify() {
     osascript -e "display notification \"$1\" with title \"Universal Control\"" >/dev/null 2>&1
 }
 
+# An exiting sharingd can remain registered with launchd for minutes after
+# SIGTERM, even after SIGKILL. pgrep/killall can miss a process in that state.
+# Verify the PID launchd owns, then ask launchd to replace it if necessary.
+sharing_pid() {
+    launchctl print "$SHARING_JOB" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}'
+}
+
+restart_sharingd() {
+    # Keep an in-progress verification if another restart is requested.
+    [ $sharing_verify_at -ge 0 ] && return
+    sharing_old_pid=$(sharing_pid)
+    killall sharingd 2>/dev/null
+    sharing_escalated=0
+    sharing_verify_at=$((SECONDS + SHARING_WAIT))
+}
+
+verify_sharingd() {
+    local pid
+    pid=$(sharing_pid)
+    if [ -n "$pid" ] && [ "$pid" != "$sharing_old_pid" ]; then
+        log "sharingd restarted (PID ${sharing_old_pid:-none} -> $pid)"
+        sharing_verify_at=-1
+    elif [ $sharing_escalated = 0 ]; then
+        log "sharingd restart incomplete (PID ${pid:-none}); requesting launchd replacement"
+        if ! launchctl kickstart -k "$SHARING_JOB" 2>/dev/null; then
+            # On macOS versions that restrict kickstart, retain a direct
+            # signal fallback only for the PID still owned by this job.
+            pid=$(sharing_pid)
+            if [ -n "$pid" ] && [ "$pid" = "$sharing_old_pid" ]; then
+                kill -KILL "$pid" 2>/dev/null
+            fi
+        fi
+        sharing_escalated=1
+        sharing_verify_at=$((SECONDS + SHARING_WAIT))
+    else
+        log "sharingd restart still incomplete (PID ${pid:-none}); next fix will retry"
+        sharing_verify_at=-1
+    fi
+}
+
 # Only the first fix of an outage notifies, plus one heads-up when retries
 # slow down to every 10 min (the other Mac is probably off or asleep).
 #
@@ -105,7 +148,8 @@ notify() {
 # every UC_EVERY-th one restarts it too. The link is down, so nobody notices.
 fix() {
     tries=$((tries + 1)); rp_restarts=$((rp_restarts + 1))
-    killall rapportd sharingd 2>/dev/null; what="rapportd+sharingd"
+    killall rapportd 2>/dev/null
+    restart_sharingd; what="rapportd+sharingd"
     if [ $rp_restarts -ge $UC_EVERY ]; then
         launchctl kickstart -k "$UC_JOB" 2>/dev/null
         last_uc_restart=$SECONDS; rp_restarts=0; what="$what+UniversalControl"
@@ -125,7 +169,7 @@ fix() {
 # the next 10 s. So restart sharingd alone and take the first 10 s again.
 # rapportd stays up: its link is fine, and restarting it grows the link pile.
 nudge() {
-    killall sharingd 2>/dev/null
+    restart_sharingd
     last_kick=$SECONDS
     log "nudge (sharingd, down for $((last_kick - down_since))s)"
 }
@@ -245,12 +289,16 @@ while :; do
 
     now=$SECONDS
 
+    if [ $sharing_verify_at -ge 0 ] && [ $now -ge $sharing_verify_at ]; then
+        verify_sharingd
+    fi
+
     # Universal Clipboard stuck, or about to be because the key counter went
     # back: restart sharingd so the counter jumps ahead of what the other
     # Mac has seen. At most twice per 10 min; the second restart is for a
     # counter that was more than 100 behind.
     if { [ $ctr_back -ge 0 ] || [ $key_fails -ge $KEY_MAX ]; } && [ $((now - key_fix_prev)) -ge 600 ]; then
-        killall sharingd 2>/dev/null
+        restart_sharingd
         key_fix_prev=$key_fix_last; key_fix_last=$now; key_fails=0; last_kick=$now
         if [ $ctr_back -ge 0 ]; then
             log "restart sharingd: Handoff key counter went back from $ctr_last to $ctr_back"
@@ -267,7 +315,7 @@ while :; do
     # other Mac within 15 s about two times in three. The link runs through
     # rapportd, so it stays up meanwhile.
     if [ $expire_at -ge 0 ] && [ $((now - expire_at)) -ge $PRE ] && [ $((now - last_kick)) -ge $NUDGE ]; then
-        killall sharingd 2>/dev/null
+        restart_sharingd
         last_kick=$now; pre_at=$now
         log "nudge (sharingd, other Mac unseen on Bluetooth for $((now - expire_at))s, link still up)"
         expire_at=-1
@@ -288,7 +336,7 @@ while :; do
         cfg_restored=1; cfg_empty_at=-1
         if defaults -currentHost import "$CFG_DOMAIN" "$CFG_COPY" 2>/dev/null; then
             launchctl kickstart -k "$UC_JOB" 2>/dev/null
-            killall sharingd 2>/dev/null
+            restart_sharingd
             last_uc_restart=$SECONDS; last_kick=$SECONDS; rp_restarts=0
             log "restore link configuration (emptied by a failed push) and restart UniversalControl+sharingd, down for $((now - down_since))s"
         else
