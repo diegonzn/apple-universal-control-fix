@@ -82,6 +82,7 @@ CFG_COPY=${UC_CFG_COPY:-"$HOME/.local/share/uc-watchdog/configuration.plist"}
 PEER=${UC_PEER_SSH:-}            # optional user@host of the other Mac, reachable with an SSH key
 PEER_COPY="${CFG_COPY%.plist}-peer.plist"
 PEER_WAIT=10                    # seconds an SSH command on the other Mac gets before it is abandoned
+PEER_FREEZE_MAX=30              # seconds the other Mac keeps its UniversalControl frozen if it is never released
 CFG_WAIT=8                      # seconds a push gets to finish before the configuration is restored
 
 state=unknown; down_since=0; last_fix=0; last_kick=-9999; tries=0; connecting_at=-9999
@@ -89,7 +90,7 @@ acts=0; win_start=$SECONDS; last_uc_restart=-9999; uc_pending=0; rp_restarts=0
 key_fails=0; key_first=-9999; key_fix_last=-9999; key_fix_prev=-9999
 sd_pid=; ctr_last=-1; ctr_back=-1
 expire_at=-1; pre_at=-1; flips=0
-cfg_save_at=-1; cfg_empty_at=-1; cfg_restored=0; cfg_is_empty=0
+cfg_save_at=-1; cfg_empty_at=-1; cfg_restored=0; cfg_is_empty=0; peer_frozen=0
 sharing_old_pid=; sharing_verify_at=-1; sharing_escalated=0
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
@@ -209,16 +210,25 @@ save_peer_configuration() {
 
 # Put the other Mac's copy back there. Its UniversalControl is frozen first
 # so it cannot sync the empty configuration back in the meantime, and it
-# is replaced 3 s later by a new one that loads the copy; by then this Mac
-# has restored its own and started a new UniversalControl as well. The
-# replacement is scheduled before the import, so that Mac's
-# UniversalControl is never left frozen if the import or the SSH stalls.
+# stays frozen until release_peer, which the restore calls once this Mac
+# has imported its own copy and started a new UniversalControl. If that
+# release never arrives, the other Mac replaces the frozen process by
+# itself after PEER_FREEZE_MAX seconds, so it is never left frozen.
 restore_peer_configuration() {
     [ -n "$PEER" ] && [ -s "$PEER_COPY" ] || return 1
     [ "$(cfg_id "$PEER_COPY")" = "$(cfg_id "$CFG_COPY")" ] || return 1
-    peer_ssh "pkill -STOP -x UniversalControl
-        nohup sh -c 'sleep 3; pkill -KILL -x UniversalControl' < /dev/null > /dev/null 2>&1 &
+    peer_frozen=1
+    peer_ssh "p=\$(pgrep -x UniversalControl); kill -STOP \$p
+        nohup sh -c \"sleep $PEER_FREEZE_MAX; kill -KILL \$p\" < /dev/null > /dev/null 2>&1 &
         defaults -currentHost import $CFG_DOMAIN -" < "$PEER_COPY" 2>/dev/null
+}
+
+# Replace the other Mac's frozen UniversalControl with a new one, which
+# loads whatever configuration that Mac now has.
+release_peer() {
+    [ $peer_frozen = 1 ] || return 0
+    peer_frozen=0
+    peer_ssh "pkill -KILL -x UniversalControl" < /dev/null 2>/dev/null
 }
 
 # Only the first fix of an outage notifies, plus one heads-up when retries
@@ -428,10 +438,12 @@ while :; do
         restore_peer_configuration && cfg_where="restore link configuration on both Macs"
         if defaults -currentHost import "$CFG_DOMAIN" "$CFG_COPY" 2>/dev/null; then
             launchctl kickstart -k "$UC_JOB" 2>/dev/null
+            release_peer
             restart_sharingd
             last_uc_restart=$SECONDS; last_kick=$SECONDS; rp_restarts=0
             log "$cfg_where (emptied by a failed push) and restart UniversalControl+sharingd, down for $((now - down_since))s"
         else
+            release_peer
             log "could not restore link configuration from $CFG_COPY"
         fi
     fi
