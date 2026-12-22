@@ -10,6 +10,7 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 mkdir -p "$HOME/.local/bin" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 install -m 755 "$DIR/mousekeys-guard.sh" "$HOME/.local/bin/mousekeys-guard.sh"
+ln -sf "$HOME/.local/bin/mousekeys-guard.sh" "$HOME/.local/bin/mousekeys-guard"
 sed -e "s|__HOME__|$HOME|g" -e "s|__LABEL__|$LABEL|g" "$DIR/mousekeys-guard.plist" > "$PLIST"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
