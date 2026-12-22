@@ -29,7 +29,13 @@ is_clamshell_desk() {
   # 2. Clamshell mode requires AC power. On battery it is never in clamshell desk mode.
   pmset -g batt 2>/dev/null | grep -q "AC Power" || return 1
 
-  # 3. Check for external monitor:
+  # 3. Require a closed lid, unless the user has explicitly confirmed a
+  # closed lid on a Mac whose lid sensor reports it open (see README).
+  if [[ ! -f ~/.config/mousekeys-guard/assume-closed ]]; then
+    ioreg -r -k AppleClamshellState -d 4 2>/dev/null | grep -q '"AppleClamshellState" = Yes' || return 1
+  fi
+
+  # 4. Check for external monitor:
   # Fast check (18ms): HDMI connection active (Samsung S22F350 on desk)
   if ioreg -l -r -c AppleHDMIPortController 2>/dev/null | grep -q '"ConnectionActive" = Yes'; then
     return 0
@@ -57,12 +63,30 @@ case "$1" in
     echo "[OK] mousekeys-guard reanudado (alertas activas en modo escritorio)."
     exit 0
     ;;
+  assume-closed)
+    mkdir -p ~/.config/mousekeys-guard
+    touch ~/.config/mousekeys-guard/assume-closed
+    log "guard lid override enabled by user"
+    echo "[OK] Tapa cerrada asumida. Ejecuta mousekeys-guard detect-lid al volver a abrirla."
+    exit 0
+    ;;
+  detect-lid)
+    rm -f ~/.config/mousekeys-guard/assume-closed
+    log "guard resumed automatic lid detection"
+    echo "[OK] Detección automática de la tapa activada."
+    exit 0
+    ;;
   status)
     echo "=== mousekeys-guard status ==="
     if [[ -f ~/.config/mousekeys-guard/disabled ]]; then
       echo "Estado: PAUSADO manualmente (~/.config/mousekeys-guard/disabled presente)"
     else
       echo "Estado: ACTIVO"
+    fi
+    if [[ -f ~/.config/mousekeys-guard/assume-closed ]]; then
+      echo "Tapa: CERRADA ASUMIDA (usa detect-lid al abrirla)"
+    else
+      echo "Tapa: detección automática"
     fi
     if is_clamshell_desk; then
       echo "Modo escritorio: SÍ (monitor externo y corriente detectados)"
