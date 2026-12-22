@@ -109,9 +109,16 @@ sharing_pid() {
 }
 
 restart_sharingd() {
-    # Keep an in-progress verification if another restart is requested.
-    [ $sharing_verify_at -ge 0 ] && return
-    sharing_old_pid=$(sharing_pid)
+    # A newly launched process may already need its own clipboard repair.
+    # Confirm the replacement before deciding whether another restart is due.
+    local pid
+    pid=$(sharing_pid)
+    if [ $sharing_verify_at -ge 0 ]; then
+        [ -n "$pid" ] && [ "$pid" != "$sharing_old_pid" ] || return 1
+        log "sharingd restarted (PID ${sharing_old_pid:-none} -> $pid)"
+        sharing_verify_at=-1
+    fi
+    sharing_old_pid=$pid
     killall sharingd 2>/dev/null
     sharing_escalated=0
     sharing_verify_at=$((SECONDS + SHARING_WAIT))
@@ -298,16 +305,19 @@ while :; do
     # Mac has seen. At most twice per 10 min; the second restart is for a
     # counter that was more than 100 behind.
     if { [ $ctr_back -ge 0 ] || [ $key_fails -ge $KEY_MAX ]; } && [ $((now - key_fix_prev)) -ge 600 ]; then
-        restart_sharingd
-        key_fix_prev=$key_fix_last; key_fix_last=$now; key_fails=0; last_kick=$now
-        if [ $ctr_back -ge 0 ]; then
-            log "restart sharingd: Handoff key counter went back from $ctr_last to $ctr_back"
-        else
-            log "restart sharingd: Universal Clipboard stuck, $KEY_MAX Handoff key requests failed"
-            notify "Copy and paste between the Macs was stuck. Restarting sharingd."
+        if restart_sharingd; then
+            key_fix_prev=$key_fix_last; key_fix_last=$now; key_fails=0; last_kick=$now
+            if [ $ctr_back -ge 0 ]; then
+                log "restart sharingd: Handoff key counter went back from $ctr_last to $ctr_back"
+            else
+                log "restart sharingd: Universal Clipboard stuck, $KEY_MAX Handoff key requests failed"
+                notify "Copy and paste between the Macs was stuck. Restarting sharingd."
+            fi
+            ctr_back=-1
         fi
+    else
+        ctr_back=-1
     fi
-    ctr_back=-1
 
     # UC's countdown is PRE seconds in and the other Mac is still unseen:
     # restart sharingd alone, once per countdown. More than half of these
