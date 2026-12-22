@@ -29,6 +29,7 @@ Restarting those two daemons by hand works, but you have to notice the drop, ope
 - If UC reconnects on its own within the **grace period** (5 s by default), it does nothing.
 - If not, it restarts `rapportd` and `sharingd` and shows a notification (see [Why both daemons are restarted at once](#why-both-daemons-are-restarted-at-once)).
 - If the link is still down 20 s later, it restarts `sharingd` alone, and once more 20 s after that (a `nudge`, see [Why some reconnects take 20 to 40 seconds](#why-some-reconnects-take-20-to-40-seconds)).
+- After any `sharingd` restart, it checks that launchd has assigned a new PID. If the previous process is stuck exiting, it asks launchd to replace it and verifies the result.
 - If the link itself failed and a push through the edge then failed, which wipes UC's saved link configuration, it puts a copy of that configuration back and restarts `UniversalControl` and `sharingd`, so UC reconnects on its own again (see [When the link itself fails](#when-the-link-itself-fails)).
 - If the link is still down, it retries after **1, 2, 5 and then every 10 minutes**, so it does not hammer the system while the other Mac is asleep or away. Retries are silent: you get one notification when the link drops and one more if the other Mac still has not answered after about 8 minutes (usually because it is off or asleep).
 - If UC is already reconnecting (`pending` or `connecting`), the other Mac has just shown up again, or you are pushing the pointer through the edge to reconnect by hand when a fix comes due, the fix waits up to 10 s, because restarting `rapportd` in the middle of the handshake severs it and makes the outage longer.
@@ -168,6 +169,39 @@ The watchdog catches this in two ways, and either one makes it restart `sharingd
 
 Both together happen at most twice in 10 minutes; the second restart is for a counter that was more than 100 behind. It does not matter who restarted `sharingd` first: the watchdog, a crash or a login.
 
+### Copy and paste is stuck: manual recovery
+
+If copy and paste between Macs stops working, try restarting `sharingd` on either Mac:
+
+```bash
+killall sharingd
+```
+
+Run it in Terminal as your normal user, without `sudo`. macOS starts the service again automatically. Wait a few seconds, copy **new text**, and paste it on the other Mac. Repeat in the opposite direction to check both ways. Handoff and other sharing features may briefly reconnect during the restart.
+
+To check that the service has restarted, compare its launchd PID before and after the restart:
+
+```bash
+launchctl print "gui/$(id -u)/com.apple.sharingd" | awk '$1 == "pid" && $2 == "=" {print $3}'
+```
+
+If the PID has not changed after a few seconds, `sharingd` may be stuck exiting. On macOS 13.7.8, the following command replaced a stuck process and restored Universal Control, even after SIGKILL had failed:
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.apple.sharingd"
+```
+
+Check the PID again and repeat the copy-and-paste test. If it still fails, try the same recovery on the other Mac and repeat the test. Newer macOS versions may restrict kickstart for system services.
+
+For diagnosis, inspect recent clipboard and Handoff key errors:
+
+```bash
+/usr/bin/log show --last 8m --style compact --info \
+  --predicate 'process == "sharingd" AND (eventMessage CONTAINS[c] "clipboard" OR eventMessage CONTAINS "Not wrapping key" OR eventMessage CONTAINS "wrappingKeyQuery")'
+```
+
+Handoff key errors can help diagnose the problem, but do not establish its cause on their own. The watchdog detects the specific patterns described above; other clipboard failures may still need manual recovery.
+
 ### Link storms and memory
 
 The watchdog also counts one more kind of log line: `Activated: CLinkClient` (subsystem `com.apple.rapport`), written each time `UniversalControl` opens a rapport link. Normally that is a handful per minute at most. On one afternoon it was thousands per minute: `rapportd` sat at 80 % CPU, the pointer took seconds to cross and keys got stuck on the other Mac. The link itself never dropped, so the old watchdog did nothing.
@@ -255,7 +289,7 @@ ioreg -r -k AppleClamshellState -d 4 | grep AppleClamshellState
 - A script cannot turn it on or off: `cfprefsd` rejects writes to `com.apple.universalaccess` unless the process has Full Disk Access. Pressing Option five times, the built-in toggle, did nothing here.
 - It does not survive a shutdown. The next morning `universalaccessd` loads it as off (`[LoadingPrefsA]: 0`) and the switch has to be turned on again by hand, which brings the confirmation back.
 
-**mousekeys-guard**, in the `mousekeys-guard/` folder, keeps that switch-on from being reverted. It is a LaunchAgent for the closed MacBook, not for the Mac that runs the watchdog. It idles on `log stream` and does nothing until System Settings logs Mouse Keys being switched on. One second later it force-quits System Settings and the Accessibility extension, waits two more seconds and checks every HID service for `MouseKeysStopsTrackpad`. All of them at 1 means the trackpad is ignored everywhere, which is the one reading that matches what the trackpad really does; it logs the result to `~/Library/Logs/mousekeys-guard.log`. Install it on that Mac with `mousekeys-guard/install.sh`, remove it with `mousekeys-guard/uninstall.sh`. What stays manual: switching Mouse Keys on after each boot. The window closing by itself is the sign that the guard acted.
+**mousekeys-guard**, in the `mousekeys-guard/` folder, keeps that switch-on from being reverted. It is a LaunchAgent for the closed MacBook, not for the Mac that runs the watchdog. It idles on `log stream` and does nothing until System Settings logs Mouse Keys being switched on. 0.3 s later it force-quits System Settings and the Accessibility extension, waits two more seconds and checks every HID service for `MouseKeysStopsTrackpad`. All of them at 1 means the trackpad is ignored everywhere, which is the one reading that matches what the trackpad really does; it logs the result to `~/Library/Logs/mousekeys-guard.log`. Right after a boot the Mac can be so busy that the guard starts several seconds after you have already flipped the switch. So when it starts it also looks back 10 minutes: if the last Mouse Keys change was that switch-on and the Accessibility extension is still running, the dialog is still open and it closes it (logged as `switched on before the guard started`). The `MouseKeysStopsTrackpad` check is not proof either: on 2026-10-30 the guard saw the switch-on 6 s late, the dialog had already reverted it, and all services still read 1 while the trackpad was live. So the guard also watches the trackpad itself. With Mouse Keys really on it logs no touches at all; if it logs 100 in a minute, the guard posts a notification on the MacBook asking you to switch Mouse Keys off and on again (at most once every 10 minutes, logged as `trackpad live in clamshell mode`). The guard automatically detects when the MacBook is used standalone (on battery, or without an external monitor attached) and suppresses these notifications so working on the go never triggers false alarms. You can also run `mousekeys-guard pause`, `mousekeys-guard resume`, or `mousekeys-guard status` from the terminal. Install it on that Mac with `mousekeys-guard/install.sh`, remove it with `mousekeys-guard/uninstall.sh`. What stays manual: switching Mouse Keys on after each boot. The window closing by itself is the sign that the guard acted.
 
 **What did not stop the touches**, each measured while a burst was running:
 
@@ -343,6 +377,8 @@ captured while a disconnect happens.
 **Will it keep restarting things while my MacBook is closed or off?** Only with backoff, at most once every 10 minutes once the retries are used up, and without more notifications. It does nothing while UC is connected.
 
 **Does it fix Sidecar or AirDrop?** It is built and tested for Universal Control only. Restarting `sharingd` can also wake up AirDrop and Handoff, but that is a side effect.
+
+**Copy and paste between the Macs is not working.** See [Copy and paste is stuck: manual recovery](#copy-and-paste-is-stuck-manual-recovery) for the restart command, verification steps and diagnostic logs.
 
 **Copy and paste between the Macs stopped working right after a fix.** `sharingd` came back with a Handoff key counter lower than the one it was using (see [Universal Clipboard stuck after a sharingd restart](#universal-clipboard-stuck-after-a-sharingd-restart)). The watchdog normally notices it on the first advertisement of the new `sharingd` and restarts it at once; failing that, it does so after the other Mac has asked for the key three times, usually within a minute of your first copy. Look for a `restart sharingd` line in the log. To do it by hand: `killall sharingd`.
 
