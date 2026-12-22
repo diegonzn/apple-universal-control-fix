@@ -81,6 +81,7 @@ CFG_DOMAIN=com.apple.universalcontrol      # per-host defaults domain that holds
 CFG_COPY=${UC_CFG_COPY:-"$HOME/.local/share/uc-watchdog/configuration.plist"}
 PEER=${UC_PEER_SSH:-}            # optional user@host of the other Mac, reachable with an SSH key
 PEER_COPY="${CFG_COPY%.plist}-peer.plist"
+PEER_WAIT=10                    # seconds an SSH command on the other Mac gets before it is abandoned
 CFG_WAIT=8                      # seconds a push gets to finish before the configuration is restored
 
 state=unknown; down_since=0; last_fix=0; last_kick=-9999; tries=0; connecting_at=-9999
@@ -173,7 +174,20 @@ save_link_configuration() {
     return 1
 }
 
-peer_ssh() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$PEER" "$@"; }
+# Run a command on the other Mac, with this function's standard input.
+# ConnectTimeout only covers getting connected; the deadline also covers
+# a Mac that goes to sleep or off the network after that, so a stalled
+# SSH can never hold up the loop or the restore on this Mac.
+peer_ssh() {
+    local pid killer rc
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$PEER" "$@" <&0 &
+    pid=$!
+    ( sleep "$PEER_WAIT"; kill $pid 2>/dev/null ) < /dev/null > /dev/null 2>&1 3<&- &
+    killer=$!
+    wait $pid 2>/dev/null; rc=$?
+    kill $killer 2>/dev/null; wait $killer 2>/dev/null
+    return $rc
+}
 cfg_id() { plutil -extract ConfigurationID raw -o - "$1" 2>/dev/null; }
 
 # Copy the other Mac's configuration too, in the background so a slow SSH
@@ -196,16 +210,15 @@ save_peer_configuration() {
 # Put the other Mac's copy back there. Its UniversalControl is frozen first
 # so it cannot sync the empty configuration back in the meantime, and it
 # is replaced 3 s later by a new one that loads the copy; by then this Mac
-# has restored its own and started a new UniversalControl as well.
+# has restored its own and started a new UniversalControl as well. The
+# replacement is scheduled before the import, so that Mac's
+# UniversalControl is never left frozen if the import or the SSH stalls.
 restore_peer_configuration() {
     [ -n "$PEER" ] && [ -s "$PEER_COPY" ] || return 1
     [ "$(cfg_id "$PEER_COPY")" = "$(cfg_id "$CFG_COPY")" ] || return 1
     peer_ssh "pkill -STOP -x UniversalControl
-        if defaults -currentHost import $CFG_DOMAIN -; then
-            nohup sh -c 'sleep 3; pkill -KILL -x UniversalControl' < /dev/null > /dev/null 2>&1 &
-        else
-            pkill -CONT -x UniversalControl; exit 1
-        fi" < "$PEER_COPY" 2>/dev/null
+        nohup sh -c 'sleep 3; pkill -KILL -x UniversalControl' < /dev/null > /dev/null 2>&1 &
+        defaults -currentHost import $CFG_DOMAIN -" < "$PEER_COPY" 2>/dev/null
 }
 
 # Only the first fix of an outage notifies, plus one heads-up when retries
