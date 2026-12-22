@@ -106,6 +106,7 @@ Edit the `EnvironmentVariables` block in `uc-watchdog.plist`, then run `./instal
 | `UC_NOTIFY` | `1` | `1` notifies when the link drops and once more if it stays down, `0` stays silent |
 | `UC_STORM_MAX` | `60` | Rapport link activations per minute that count as a link storm (normal is a handful) |
 | `UC_MEM_MAX` | `200` | MB of memory for the `UniversalControl` process before it gets restarted (normal is 20 to 40) |
+| `UC_PEER_SSH` | not set | `user@host` of the other Mac, set with `UC_PEER_SSH=user@host ./install.sh` (a reinstall keeps it). Lets the watchdog restore the link configuration on both Macs, see [When the link itself fails](#when-the-link-itself-fails) |
 | `UC_LOG` | `~/Library/Logs/uc-watchdog.log` | Log file path |
 
 About `UC_GRACE`: in real use, only 5 of 21 drops recovered on their own (in 1, 1, 2, 9 and 14 s); the other 16 needed the fix anyway. By the time UC reports the drop it has already missed the other Mac's BLE advertisements for 45 s, so waiting longer rarely pays off: each second of grace is added to almost every real drop. 5 s still covers the quick self-recoveries, and restarting the daemons while the link is already down does no harm. Raise it if you see `fix` lines for drops that would have recovered on their own.
@@ -152,7 +153,17 @@ UC handles these differently. Within 2 s it has a new link (`Connection Ready`),
 
 Unless a push failed first. Starting a push empties that configuration (`Configuration Changed: 9A1702C2:[...] -> 71F2473C:[]`, 5 ms before `Sending glue`), and only a push the other Mac accepts writes it back. A push it refuses (`TargetReply status=2`) or that lets go of the edge early (`agentExitedHotZone`) leaves it empty, and with nothing configured no restart reconnects anything: on 5 Oct that cost 6 min 51 s at 13:51 and 5 min 36 s at 17:17, both ended by a later push that the other Mac accepted.
 
-So the watchdog keeps a copy of the configuration (`defaults -currentHost export com.apple.universalcontrol`) every time UC connects, and when the configuration goes empty while the link is down and stays empty for 8 s, it imports the copy back, restarts `UniversalControl` so it loads it, and restarts `sharingd` so the other Mac is sighted afresh. The log line is `restore link configuration (emptied by a failed push) and restart UniversalControl+sharingd`. This was added on 5 Oct and has only been checked in simulation; whether the other Mac keeps its own emptied copy of the configuration and wins the merge is the open question, and the next failed push will answer it.
+So the watchdog keeps a copy of the configuration (`defaults -currentHost export com.apple.universalcontrol`) every time UC connects, and when the configuration goes empty while the link is down and stays empty for 8 s, it imports the copy back, restarts `UniversalControl` so it loads it, and restarts `sharingd` so the other Mac is sighted afresh. The log line is `restore link configuration (emptied by a failed push) and restart UniversalControl+sharingd`.
+
+The other Mac can undo that. On 22 Dec a push failed while the other Mac was reachable, so it received the empty configuration as well. The configuration is a history of versions and the empty one was the newer, so when the watchdog restored its copy and the Macs synced, the other Mac's empty version won (`Configuration Changed: 1AF513DA:[...] -> 3942D4B6:[]` one second after the new `UniversalControl` started). The Macs then showed as connected with no link between their screens (`Display Layout Links: []`), and the pointer stopped at the edge. Putting the linked version back on both Macs at once, with a new `UniversalControl` on each, fixed it.
+
+The watchdog does that by itself if you give it SSH access to the other Mac:
+
+```bash
+UC_PEER_SSH=user@other-mac.local ./install.sh
+```
+
+This needs Remote Login enabled on the other Mac and an SSH key that works without a prompt (`ssh -o BatchMode=yes user@other-mac.local true`). With it set, every time the watchdog copies this Mac's configuration it also copies the other Mac's (`configuration-peer.plist`, kept only if it is the same version). On a restore it first freezes `UniversalControl` on the other Mac so it cannot sync in between, imports that copy there, restores this Mac as before, and the other Mac replaces its frozen `UniversalControl` 3 s later. The log line then reads `restore link configuration on both Macs (emptied by a failed push) ...`. If the other Mac cannot be reached, only this Mac is restored. The watchdog also never keeps an empty configuration as its copy.
 
 Two lines start the 10 s hold besides `pending` and `connecting`, because fixes were cutting reconnections that UC had not yet logged as `pending`. On 2 Oct a fix came 9 ms after `Sending glue`. On 5 Oct fix #2 came 25 ms after `Device Available`. In both cases that line was what woke the watchdog's loop.
 
