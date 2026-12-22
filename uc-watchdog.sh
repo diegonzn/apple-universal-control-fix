@@ -358,9 +358,11 @@ while :; do
     # The configuration has been empty for CFG_WAIT seconds and the link
     # is still down: the push failed. Put the copy back and let a new
     # UniversalControl load it; a sharingd restart then gets the other Mac
-    # sighted afresh so the configured link reconnects. Once per outage.
+    # sighted afresh so the configured link reconnects. Wait for any active
+    # connection handshake to finish before restoring. Once per outage.
     if [ "$state" = down ] && [ $cfg_empty_at -ge 0 ] && [ $cfg_restored = 0 ] &&
-       [ $((now - cfg_empty_at)) -ge $CFG_WAIT ] && [ -s "$CFG_COPY" ]; then
+       [ $((now - cfg_empty_at)) -ge $CFG_WAIT ] && [ $((now - connecting_at)) -ge $HOLD ] &&
+       [ -s "$CFG_COPY" ]; then
         cfg_restored=1; cfg_empty_at=-1
         if defaults -currentHost import "$CFG_DOMAIN" "$CFG_COPY" 2>/dev/null; then
             launchctl kickstart -k "$UC_JOB" 2>/dev/null
